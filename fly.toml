@@ -1,0 +1,40 @@
+# fly.toml - Fly.io configuration for Order Management MCP Server
+# See https://fly.io/docs/reference/configuration/ for information about how to use this file.
+
+app = "fz-company-mcp"
+primary_region = "sjc"  # Change to your preferred region
+
+[build]
+
+[env]
+  NODE_ENV = "production"
+  OAUTH_ISSUER = "https://fz-mcp.fly.dev/"
+  # Add your JWT_SECRET as a secret: fly secrets set JWT_SECRET=your-secret-key
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "connections"
+    hard_limit = 250
+    soft_limit = 200
+
+[[vm]]
+  memory = "256mb"
+  cpu_kind = "shared"
+  cpus = 1
+
+[checks]
+  [checks.health]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    path = "/health"
+    port = 8080
+    timeout = "5s"
+    type = "http"

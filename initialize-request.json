@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":"2025-03-26","capabilities":{"experimental":{"openai/visibility":{"enabled":true}}},"clientInfo":{"name":"openai-mcp","version":"1.0.0"}}}
