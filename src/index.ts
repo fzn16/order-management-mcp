@@ -36,6 +36,8 @@ import {
   logError
 } from './logger.js';
 import { logMcpProtocolMessage } from './logging-transport.js';
+import { globalSessionStore } from './session-store.js';
+import { randomUUID } from 'node:crypto';
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
@@ -79,15 +81,15 @@ function getCompanySelectionPrompt(user: User, errorMessage?: string): {
  */
 function withToolLogging<T extends Record<string, any>>(
   toolName: string,
-  handler: (params: T, context: { authInfo?: { extra?: { user?: User } } }) => Promise<any>
-): (params: T, context: { authInfo?: { extra?: { user?: User } } }) => Promise<any> {
-  return async (params: T, context: { authInfo?: { extra?: { user?: User } } }) => {
+  handler: (params: T, context: { authInfo?: { extra?: { user?: User } }; sessionId?: string }) => Promise<any>
+): (params: T, context: { authInfo?: { extra?: { user?: User } }; sessionId?: string }) => Promise<any> {
+  return async (params: T, context: { authInfo?: { extra?: { user?: User } }; sessionId?: string }) => {
     // Try to get request ID from context if available, otherwise generate one
     const requestId = (context as any).requestId || 'tool-call-' + Date.now();
     const user = context.authInfo?.extra?.user;
     const userInfo = user ? { id: user.id, name: user.name } : undefined;
 
-    // Log tool call
+    // Log tool call (include sessionId if available)
     logMcpToolCall(requestId, toolName, params, userInfo);
 
     try {
@@ -107,8 +109,9 @@ function withToolLogging<T extends Record<string, any>>(
 
 /**
  * Creates and configures the MCP server with all tools
- * Stateless design with guided company selection
+ * Stateful design with session-based company selection
  * User context is passed per-request via the request metadata
+ * Company context is stored in session state
  */
 function createOrderManagementServer(): McpServer {
   const server = new McpServer({
@@ -209,42 +212,43 @@ Always ask the user to confirm or select a company before calling list_orders, g
   );
 
   // ============================================================================
-  // TOOL: list_orders
-  // Requires company_id - guides user to select if invalid
+  // TOOL: set_company_context
+  // Sets the active company for the session
   // ============================================================================
   server.registerTool(
-    'list_orders',
+    'set_company_context',
     {
-      title: 'list orders',
-      description: `Lists all orders for a specific company.
+      title: 'set company context',
+      description: `Sets the active company for this session.
 
-PREREQUISITES:
-- You MUST have a valid company_id before calling this tool
-- If you don't have a company_id, call list_companies first and ask the user to choose
+After calling list_companies and getting user confirmation, use this tool
+to remember the company selection for the session.
 
-PARAMETERS:
-- company_id (required): Get this from list_companies after user confirms/selects
-- status (optional): Filter by order status
-- limit (optional): Max orders to return (default 50)`,
+Once set, you won't need to provide company_id to other tools (list_orders,
+get_order, update_order_status) - they will use the session's active company.
+
+IMPORTANT: Always call this after the user confirms their company selection.`,
       inputSchema: {
-        company_id: z.string().describe('Required. The company ID from list_companies. Ask user to select if unknown.'),
-        status: z.enum(ORDER_STATUSES).optional().describe('Optional: Filter by status'),
-        limit: z.number().min(1).max(100).optional().describe('Max orders to return (default: 50)')
+        company_id: z.string().describe('The company ID to set as active for this session.')
       },
       annotations: {
-        title: 'List Orders'
+        title: 'Set Company Context'
       },
       _meta: {
         'openai/visibility': 'public'
       }
     },
-    withToolLogging('list_orders', async ({ company_id, status, limit = 50 }, { authInfo }) => {
+    withToolLogging('set_company_context', async ({ company_id }, { authInfo, sessionId }) => {
       const user = authInfo?.extra?.user as User | undefined;
       if (!user) {
         throw new Error('User context not found in auth info');
       }
 
-      // Check if user has access - if not, show company selection
+      if (!sessionId) {
+        throw new Error('Session ID not found. Session management must be enabled.');
+      }
+
+      // Validate that user has access to this company
       if (!userOwnsCompany(user.id, company_id)) {
         return getCompanySelectionPrompt(
           user,
@@ -260,7 +264,109 @@ PARAMETERS:
         );
       }
 
-      let orders = getOrdersByCompany(company_id);
+      // Store company selection in session
+      const success = globalSessionStore.setCompanyId(sessionId, company_id);
+
+      if (!success) {
+        throw new Error('Failed to update session. Session may have expired.');
+      }
+
+      const text = '✅ **Company Context Set**\n\n' +
+        'Active company: **' + company.name + '** (ID: `' + company_id + '`)\n\n' +
+        'You can now use order management tools without specifying company_id. ' +
+        'The session will remember this company for all subsequent operations.';
+
+      return {
+        content: [{ type: 'text', text }],
+        structuredContent: {
+          success: true,
+          companyId: company_id,
+          companyName: company.name,
+          message: 'Company context stored in session',
+          sessionId
+        },
+        _meta: {
+          'openai/toolInvocation/invoking': 'Setting company context...',
+          'openai/toolInvocation/invoked': 'Company context set.'
+        }
+      };
+    })
+  );
+
+  // ============================================================================
+  // TOOL: list_orders
+  // company_id is now optional - uses session context if not provided
+  // ============================================================================
+  server.registerTool(
+    'list_orders',
+    {
+      title: 'list orders',
+      description: `Lists all orders for a specific company.
+
+PREREQUISITES:
+- You need a company_id (either provided or set via set_company_context)
+- If no company context is set, call list_companies and set_company_context first
+
+PARAMETERS:
+- company_id (optional): The company ID. If not provided, uses the session's active company.
+- status (optional): Filter by order status
+- limit (optional): Max orders to return (default 50)`,
+      inputSchema: {
+        company_id: z.string().optional().describe('Optional. The company ID. If not provided, uses the session\'s active company from set_company_context.'),
+        status: z.enum(ORDER_STATUSES).optional().describe('Optional: Filter by status'),
+        limit: z.number().min(1).max(100).optional().describe('Max orders to return (default: 50)')
+      },
+      annotations: {
+        title: 'List Orders'
+      },
+      _meta: {
+        'openai/visibility': 'public'
+      }
+    },
+    withToolLogging('list_orders', async ({ company_id, status, limit = 50 }, { authInfo, sessionId }) => {
+      const user = authInfo?.extra?.user as User | undefined;
+      if (!user) {
+        throw new Error('User context not found in auth info');
+      }
+
+      // Resolve company_id: use provided value or get from session
+      let resolvedCompanyId = company_id;
+      if (!resolvedCompanyId && sessionId) {
+        resolvedCompanyId = globalSessionStore.getCompanyId(sessionId);
+      }
+
+      // If still no company_id, prompt user to select
+      if (!resolvedCompanyId) {
+        return {
+          content: [{
+            type: 'text',
+            text: 'No company context set. Please call list_companies and set_company_context first, or provide a company_id parameter.'
+          }],
+          structuredContent: {
+            error: 'No company context',
+            hint: 'Call list_companies to see available companies, then use set_company_context to set the active company.'
+          },
+          isError: true
+        };
+      }
+
+      // Check if user has access - if not, show company selection
+      if (!userOwnsCompany(user.id, resolvedCompanyId)) {
+        return getCompanySelectionPrompt(
+          user,
+          'You do not have access to company "' + resolvedCompanyId + '".'
+        );
+      }
+
+      const company = mockCompanies.get(resolvedCompanyId);
+      if (!company) {
+        return getCompanySelectionPrompt(
+          user,
+          'Company "' + resolvedCompanyId + '" not found.'
+        );
+      }
+
+      let orders = getOrdersByCompany(resolvedCompanyId);
 
       if (status) {
         orders = orders.filter(o => o.status === status);
@@ -281,7 +387,7 @@ PARAMETERS:
       const response: ListOrdersResponse = {
         orders: orderSummaries,
         count: orderSummaries.length,
-        companyId: company_id,
+        companyId: resolvedCompanyId,
         companyName: company.name
       };
 
@@ -312,7 +418,7 @@ PARAMETERS:
 
   // ============================================================================
   // TOOL: get_order
-  // Requires company_id and order_id
+  // company_id is now optional - uses session context if not provided
   // ============================================================================
   server.registerTool(
     'get_order',
@@ -321,13 +427,12 @@ PARAMETERS:
       description: `Gets detailed information about a specific order.
 
 PREREQUISITES:
-- You MUST have both a valid company_id and order_id
-- If you don't have a company_id, call list_companies first
-- If you don't have an order_id, call list_orders first
+- You need a company_id (either provided or set via set_company_context)
+- You MUST have an order_id (from list_orders)
 
 The order must belong to the specified company.`,
       inputSchema: {
-        company_id: z.string().describe('Required. The company ID that owns this order.'),
+        company_id: z.string().optional().describe('Optional. The company ID that owns this order. If not provided, uses the session\'s active company.'),
         order_id: z.string().describe('Required. The order ID to retrieve.')
       },
       annotations: {
@@ -337,47 +442,68 @@ The order must belong to the specified company.`,
         'openai/visibility': 'public'
       }
     },
-    withToolLogging('get_order', async ({ company_id, order_id }, { authInfo }) => {
+    withToolLogging('get_order', async ({ company_id, order_id }, { authInfo, sessionId }) => {
       const user = authInfo?.extra?.user as User | undefined;
       if (!user) {
         throw new Error('User context not found in auth info');
       }
 
-      // Check company access
-      if (!userOwnsCompany(user.id, company_id)) {
-        return getCompanySelectionPrompt(
-          user,
-          'You do not have access to company "' + company_id + '".'
-        );
+      // Resolve company_id: use provided value or get from session
+      let resolvedCompanyId = company_id;
+      if (!resolvedCompanyId && sessionId) {
+        resolvedCompanyId = globalSessionStore.getCompanyId(sessionId);
       }
 
-      const company = mockCompanies.get(company_id);
-      if (!company) {
-        return getCompanySelectionPrompt(
-          user,
-          'Company "' + company_id + '" not found.'
-        );
-      }
-
-      const order = mockOrders.get(order_id);
-      
-      if (!order) {
+      // If still no company_id, prompt user to select
+      if (!resolvedCompanyId) {
         return {
-          content: [{ 
-            type: 'text', 
-            text: 'Order "' + order_id + '" not found. Use list_orders to see available orders for ' + company.name + '.' 
+          content: [{
+            type: 'text',
+            text: 'No company context set. Please call list_companies and set_company_context first, or provide a company_id parameter.'
           }],
-          structuredContent: { 
-            error: 'Order not found',
-            companyId: company_id,
-            companyName: company.name,
-            hint: 'Call list_orders with company_id="' + company_id + '" to see available orders.'
+          structuredContent: {
+            error: 'No company context',
+            hint: 'Call list_companies to see available companies, then use set_company_context to set the active company.'
           },
           isError: true
         };
       }
 
-      if (order.companyId !== company_id) {
+      // Check company access
+      if (!userOwnsCompany(user.id, resolvedCompanyId)) {
+        return getCompanySelectionPrompt(
+          user,
+          'You do not have access to company "' + resolvedCompanyId + '".'
+        );
+      }
+
+      const company = mockCompanies.get(resolvedCompanyId);
+      if (!company) {
+        return getCompanySelectionPrompt(
+          user,
+          'Company "' + resolvedCompanyId + '" not found.'
+        );
+      }
+
+      const order = mockOrders.get(order_id);
+
+      if (!order) {
+        return {
+          content: [{
+            type: 'text',
+            text: 'Order "' + order_id + '" not found. Use list_orders to see available orders for ' + company.name + '.'
+          }],
+          structuredContent: {
+            error: 'Order not found',
+            companyId: resolvedCompanyId,
+            companyName: company.name,
+            hint: 'Call list_orders to see available orders.'
+          },
+          isError: true
+        };
+      }
+
+      if (order.companyId !== resolvedCompanyId) {
         return {
           content: [{ 
             type: 'text', 
@@ -392,9 +518,9 @@ The order must belong to the specified company.`,
         };
       }
 
-      const response: GetOrderResponse = { 
+      const response: GetOrderResponse = {
         order,
-        companyId: company_id,
+        companyId: resolvedCompanyId,
         companyName: company.name
       };
 
@@ -436,7 +562,7 @@ The order must belong to the specified company.`,
 
   // ============================================================================
   // TOOL: update_order_status
-  // Requires company_id and order_id, validates transitions
+  // company_id is now optional - uses session context if not provided
   // ============================================================================
   server.registerTool(
     'update_order_status',
@@ -445,7 +571,8 @@ The order must belong to the specified company.`,
       description: `Updates the status of an order.
 
 PREREQUISITES:
-- You MUST have both a valid company_id and order_id
+- You need a company_id (either provided or set via set_company_context)
+- You MUST have an order_id
 - ALWAYS confirm with the user before changing order status
 
 VALID STATUS TRANSITIONS:
@@ -459,7 +586,7 @@ VALID STATUS TRANSITIONS:
 
 IMPORTANT: Ask user to confirm the status change before executing.`,
       inputSchema: {
-        company_id: z.string().describe('Required. The company ID that owns this order.'),
+        company_id: z.string().optional().describe('Optional. The company ID that owns this order. If not provided, uses the session\'s active company.'),
         order_id: z.string().describe('Required. The order ID to update.'),
         new_status: z.enum(ORDER_STATUSES).describe('The new status. Must be a valid transition from current status.'),
         notes: z.string().optional().describe('Optional notes about this status change.')
@@ -471,42 +598,63 @@ IMPORTANT: Ask user to confirm the status change before executing.`,
         'openai/visibility': 'public'
       }
     },
-    withToolLogging('update_order_status', async ({ company_id, order_id, new_status, notes }, { authInfo }) => {
+    withToolLogging('update_order_status', async ({ company_id, order_id, new_status, notes }, { authInfo, sessionId }) => {
       const user = authInfo?.extra?.user as User | undefined;
       if (!user) {
         throw new Error('User context not found in auth info');
       }
 
+      // Resolve company_id: use provided value or get from session
+      let resolvedCompanyId = company_id;
+      if (!resolvedCompanyId && sessionId) {
+        resolvedCompanyId = globalSessionStore.getCompanyId(sessionId);
+      }
+
+      // If still no company_id, prompt user to select
+      if (!resolvedCompanyId) {
+        return {
+          content: [{
+            type: 'text',
+            text: 'No company context set. Please call list_companies and set_company_context first, or provide a company_id parameter.'
+          }],
+          structuredContent: {
+            error: 'No company context',
+            hint: 'Call list_companies to see available companies, then use set_company_context to set the active company.'
+          },
+          isError: true
+        };
+      }
+
       // Check company access
-      if (!userOwnsCompany(user.id, company_id)) {
+      if (!userOwnsCompany(user.id, resolvedCompanyId)) {
         return getCompanySelectionPrompt(
           user,
-          'You do not have access to company "' + company_id + '".'
+          'You do not have access to company "' + resolvedCompanyId + '".'
         );
       }
 
-      const company = mockCompanies.get(company_id);
+      const company = mockCompanies.get(resolvedCompanyId);
       if (!company) {
         return getCompanySelectionPrompt(
           user,
-          'Company "' + company_id + '" not found.'
+          'Company "' + resolvedCompanyId + '" not found.'
         );
       }
 
       const order = mockOrders.get(order_id);
-      
+
       if (!order) {
         return {
-          content: [{ 
-            type: 'text', 
-            text: 'Order "' + order_id + '" not found.' 
+          content: [{
+            type: 'text',
+            text: 'Order "' + order_id + '" not found.'
           }],
           structuredContent: { error: 'Order not found' },
           isError: true
         };
       }
 
-      if (order.companyId !== company_id) {
+      if (order.companyId !== resolvedCompanyId) {
         return {
           content: [{ 
             type: 'text', 
@@ -556,7 +704,7 @@ IMPORTANT: Ask user to confirm the status change before executing.`,
       const response: UpdateOrderStatusResponse = {
         success: true,
         order,
-        companyId: company_id,
+        companyId: resolvedCompanyId,
         companyName: company.name,
         message: 'Order ' + order.orderNumber + ' status updated from "' + previousStatus + '" to "' + new_status + '".'
       };
@@ -588,6 +736,12 @@ IMPORTANT: Ask user to confirm the status change before executing.`,
  * User context is passed per-request via authInfo.extra.user
  */
 const globalMcpServer = createOrderManagementServer();
+
+/**
+ * Transport instances are maintained per session
+ * Key: sessionId, Value: transport instance
+ */
+const transportStore = new Map<string, StreamableHTTPServerTransport>();
 
 function handleCors(res: ServerResponse): void {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -723,11 +877,55 @@ async function main(): Promise<void> {
         extra: { user: authResult.user }
       };
 
-      // Use stateless mode - no session tracking required
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,  // Stateless mode
-        enableJsonResponse: true
-      });
+      // Handle DELETE requests for session termination
+      if (req.method === 'DELETE') {
+        const sessionId = req.headers['mcp-session-id'] as string | undefined;
+        if (sessionId) {
+          // Clean up session state
+          globalSessionStore.delete(sessionId);
+
+          // Clean up transport
+          const transport = transportStore.get(sessionId);
+          if (transport) {
+            await transport.close();
+            transportStore.delete(sessionId);
+          }
+
+          sendJson(res, 200, { message: 'Session terminated' }, 'Session Terminated', false, requestId);
+        } else {
+          sendJson(res, 400, { error: 'Missing Mcp-Session-Id header' }, 'Missing Session ID', false, requestId);
+        }
+        return;
+      }
+
+      // Get or create transport for session
+      // Check if this is a request with an existing session
+      const existingSessionId = req.headers['mcp-session-id'] as string | undefined;
+      let transport = existingSessionId ? transportStore.get(existingSessionId) : undefined;
+
+      // Create new transport if needed
+      if (!transport) {
+        transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => randomUUID(),
+          enableJsonResponse: true,
+          onsessioninitialized: async (sessionId: string) => {
+            // Initialize session in session store
+            globalSessionStore.initialize(sessionId, user.id);
+            console.log(`[SESSION] Initialized session ${sessionId} for user ${user.name}`);
+
+            // Store transport for this session
+            transportStore.set(sessionId, transport!);
+          },
+          onsessionclosed: async (sessionId: string) => {
+            // Clean up session state
+            globalSessionStore.delete(sessionId);
+            console.log(`[SESSION] Closed session ${sessionId}`);
+
+            // Remove transport from store
+            transportStore.delete(sessionId);
+          }
+        });
+      }
 
       // Set up message interceptor for logging incoming MCP messages
       const originalOnMessage = transport.onmessage;
@@ -760,17 +958,22 @@ async function main(): Promise<void> {
       };
 
       try {
-        await globalMcpServer.connect(transport);
+        // Connect transport to server if this is a new transport
+        if (!existingSessionId) {
+          await globalMcpServer.connect(transport);
+        }
         await transport.handleRequest(reqWithAuth, res);
       } catch (error) {
         logError(requestId, error, 'MCP Request Error');
         if (!res.headersSent) {
           sendJson(res, 500, { error: 'Internal server error' }, 'MCP Internal Error', false, requestId);
         }
-      } finally {
-        // Close the transport after the request to clean up resources
-        await transport.close();
       }
+      // NOTE: We don't close the transport here - it persists for the session
+      // Transport will be closed when:
+      // 1. Client sends DELETE request to terminate session
+      // 2. Session expires (handled by onsessionclosed callback)
+      // 3. Server shuts down
       return;
     }
 
@@ -789,6 +992,10 @@ async function main(): Promise<void> {
     console.log('Health check: http://0.0.0.0:' + PORT + '/health');
     console.log('OAuth metadata: http://0.0.0.0:' + PORT + '/.well-known/oauth-protected-resource');
     console.log('');
+    console.log('Session Management: ENABLED');
+    console.log('  Mode: Stateful with session-based company context');
+    console.log('  Session TTL: 1 hour');
+    console.log('');
     console.log('Logging: ' + (enableLogging ? 'ENABLED' : 'DISABLED'));
     console.log('  Format: ' + (structuredLogging ? 'JSON (structured)' : 'Human-readable'));
     console.log('  To disable: Set ENABLE_LOGGING=false');
@@ -801,6 +1008,7 @@ async function main(): Promise<void> {
     console.log('  ✓ MCP protocol message logging (JSON-RPC)');
     console.log('  ✓ MCP tool call and response logging');
     console.log('  ✓ Authentication event logging');
+    console.log('  ✓ Session lifecycle logging');
     console.log('');
     console.log('Test with mock tokens:');
     console.log('  Authorization: Bearer mock_token_user_001  (owns Tech Gadgets Inc + Fashion Forward)');
@@ -808,6 +1016,45 @@ async function main(): Promise<void> {
     console.log('  Authorization: Bearer mock_token_user_003  (owns Tech Gadgets Inc + Home Essentials Co)');
     console.log('========================================');
   });
+
+  // Graceful shutdown handler
+  const shutdown = async () => {
+    console.log('\n[SHUTDOWN] Cleaning up sessions and transports...');
+
+    // Close all transports
+    const sessionIds = Array.from(transportStore.keys());
+    for (const sessionId of sessionIds) {
+      const transport = transportStore.get(sessionId);
+      if (transport) {
+        try {
+          await transport.close();
+          console.log(`[SHUTDOWN] Closed transport for session ${sessionId}`);
+        } catch (error) {
+          console.error(`[SHUTDOWN] Error closing transport for session ${sessionId}:`, error);
+        }
+      }
+    }
+    transportStore.clear();
+
+    // Shutdown session store
+    globalSessionStore.shutdown();
+    console.log('[SHUTDOWN] Session store shutdown complete');
+
+    // Close HTTP server
+    httpServer.close(() => {
+      console.log('[SHUTDOWN] HTTP server closed');
+      process.exit(0);
+    });
+
+    // Force exit after 10 seconds
+    setTimeout(() => {
+      console.error('[SHUTDOWN] Forced exit after timeout');
+      process.exit(1);
+    }, 10000);
+  };
+
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 main().catch(console.error);
